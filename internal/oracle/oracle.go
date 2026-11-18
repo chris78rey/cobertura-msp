@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	_ "github.com/sijms/go-ora/v2"
 )
@@ -79,39 +80,60 @@ func GetTramite(db *sql.DB, schema string, digTramite int64) (*Tramite, error) {
 	return t, nil
 }
 
-// calcTandas: una segunda tanda (consulta a la fecha de alta) solo tiene sentido si la fecha
-// de alta existe y es distinta de la fecha hasta; con la misma fecha el certificado sería idéntico.
-func calcTandas(t *Tramite) int {
-	if t.DIG_FECHA_ALTA == "" || t.DIG_FECHA_ALTA == t.DIG_FECHA_HASTA {
-		return 1
-	}
-	return 2
+// parseFechaDMY interpreta "DD-MM-YYYY" (formato con el que se cargan las fechas del trámite).
+func parseFechaDMY(s string) (time.Time, bool) {
+	t, err := time.Parse("02-01-2006", strings.TrimSpace(s))
+	return t, err == nil
 }
 
+// fechasConsulta aplica la regla de negocio de cobertura_integrada (_expandir_cedulas_para_cobertura):
+//   - sin DIG_FECHA_HASTA no se consulta nada;
+//   - por defecto se consulta una sola fecha: HASTA;
+//   - si DIG_FECHA_PLANILLA < DIG_FECHA_ALTA se consultan dos: PLANILLA y ALTA (en lugar de HASTA).
+func (t *Tramite) fechasConsulta() []string {
+	if strings.TrimSpace(t.DIG_FECHA_HASTA) == "" {
+		return nil
+	}
+	if pl, ok := parseFechaDMY(t.DIG_FECHA_PLANILLA); ok {
+		if al, ok := parseFechaDMY(t.DIG_FECHA_ALTA); ok && pl.Before(al) {
+			return []string{t.DIG_FECHA_PLANILLA, t.DIG_FECHA_ALTA}
+		}
+	}
+	return []string{t.DIG_FECHA_HASTA}
+}
+
+// calcTandas = cantidad de fechas distintas que se consultan (0, 1 o 2).
+func calcTandas(t *Tramite) int {
+	return len(t.fechasConsulta())
+}
+
+// cedulasConsulta: el titular siempre; los dependientes solo si el titular es menor de edad
+// (DIG_MENOR_EDAD = 'S'); el dependiente 2 se omite si es igual al 1.
+func (t *Tramite) cedulasConsulta() []string {
+	var cedulas []string
+	if c := strings.TrimSpace(t.DIG_CEDULA); c != "" {
+		cedulas = append(cedulas, c)
+	}
+	if strings.EqualFold(strings.TrimSpace(t.DIG_MENOR_EDAD), "S") {
+		d1 := strings.TrimSpace(t.DIG_DEPENDIENTE_01)
+		d2 := strings.TrimSpace(t.DIG_DEPENDIENTE_02)
+		if d1 != "" {
+			cedulas = append(cedulas, d1)
+		}
+		if d2 != "" && d2 != d1 {
+			cedulas = append(cedulas, d2)
+		}
+	}
+	return cedulas
+}
+
+// BuildJobs: por cada fecha de consulta, una consulta por cada cédula (CC_01, CC_02, ...).
 func (t *Tramite) BuildJobs() []PDFJob {
 	var jobs []PDFJob
 	pdfNum := 1
-
-	cedulas := []string{t.DIG_CEDULA}
-	if t.DIG_DEPENDIENTE_01 != "" {
-		cedulas = append(cedulas, t.DIG_DEPENDIENTE_01)
-	}
-	if t.DIG_DEPENDIENTE_02 != "" {
-		cedulas = append(cedulas, t.DIG_DEPENDIENTE_02)
-	}
-
-	if t.Tandas == 1 {
-		for _, c := range cedulas {
-			jobs = append(jobs, PDFJob{Cedula: c, Fecha: t.DIG_FECHA_HASTA, PDFNum: pdfNum, Tanda: 1})
-			pdfNum++
-		}
-	} else {
-		for _, c := range cedulas {
-			jobs = append(jobs, PDFJob{Cedula: c, Fecha: t.DIG_FECHA_HASTA, PDFNum: pdfNum, Tanda: 1})
-			pdfNum++
-		}
-		for _, c := range cedulas {
-			jobs = append(jobs, PDFJob{Cedula: c, Fecha: t.DIG_FECHA_ALTA, PDFNum: pdfNum, Tanda: 2})
+	for i, fecha := range t.fechasConsulta() {
+		for _, c := range t.cedulasConsulta() {
+			jobs = append(jobs, PDFJob{Cedula: c, Fecha: fecha, PDFNum: pdfNum, Tanda: i + 1})
 			pdfNum++
 		}
 	}
