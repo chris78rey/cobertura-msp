@@ -22,8 +22,8 @@ type Generator struct {
 	MaxRetries  int
 	browser     *rod.Browser
 	ownsBrowser bool
-	dryRun      bool        // solo pruebas: llena el formulario pero no consulta
-	slots       []*rod.Page // pestañas persistentes (se reutilizan entre trámites)
+	dryRun      bool   // solo pruebas: llena el formulario pero no consulta
+	slots       []*tab // pestañas persistentes (se reutilizan entre trámites)
 }
 
 func NewGenerator(outputDir string, browser *rod.Browser) *Generator {
@@ -44,6 +44,21 @@ func (g *Generator) Start() error {
 	return nil
 }
 
+// tab es una ventana con su propio contexto de navegador (cookies aisladas): el sitio guarda
+// el token del captcha en una cookie y, si las pestañas la comparten, se pisan entre sí.
+type tab struct {
+	page *rod.Page
+	ctx  *rod.Browser
+}
+
+func (t *tab) close() {
+	if t == nil {
+		return
+	}
+	_ = t.page.Close()
+	_ = t.ctx.Close()
+}
+
 // SetOutputDir cambia el directorio donde se guardan los PDFs (las pestañas se conservan).
 func (g *Generator) SetOutputDir(dir string) {
 	os.MkdirAll(dir, 0755)
@@ -51,11 +66,9 @@ func (g *Generator) SetOutputDir(dir string) {
 }
 
 func (g *Generator) CloseTabs() {
-	for i, p := range g.slots {
-		if p != nil {
-			_ = p.Close()
-			g.slots[i] = nil
-		}
+	for i, t := range g.slots {
+		t.close()
+		g.slots[i] = nil
 	}
 }
 
@@ -91,7 +104,7 @@ var errNoData = errors.New("no data")
 
 const (
 	maxSiteErrs  = 3
-	resultWait   = 40 * time.Second
+	resultWait   = 20 * time.Second
 	pollInterval = 150 * time.Millisecond
 )
 
@@ -141,7 +154,7 @@ func (g *Generator) GenerateBatch(jobs []Job, tabs int, onDone func(Result)) []R
 	return results
 }
 
-func (g *Generator) runJob(pp **rod.Page, j Job) Result {
+func (g *Generator) runJob(pp **tab, j Job) Result {
 	r := Result{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum}
 	esperasLimite, siteErrs := 0, 0
 	for attempt := 1; attempt <= g.MaxRetries; attempt++ {
@@ -155,10 +168,8 @@ func (g *Generator) runJob(pp **rod.Page, j Job) Result {
 		r.Error = err
 		fmt.Fprintf(os.Stderr, "[MSP] %s intento %d/%d falló: %v\n", j.Cedula, attempt, g.MaxRetries, err)
 		// Ante cualquier error se descarta la pestaña: la siguiente consulta abre una limpia.
-		if *pp != nil {
-			_ = (*pp).Close()
-			*pp = nil
-		}
+		(*pp).close()
+		*pp = nil
 		var le *LimitError
 		var se *SiteError
 		switch {
@@ -186,7 +197,7 @@ func (g *Generator) runJob(pp **rod.Page, j Job) Result {
 	return r
 }
 
-func (g *Generator) tryJob(pp **rod.Page, j Job) (path string, err error) {
+func (g *Generator) tryJob(pp **tab, j Job) (path string, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("panic: %v", rec)
@@ -196,13 +207,13 @@ func (g *Generator) tryJob(pp **rod.Page, j Job) (path string, err error) {
 	defer cancel()
 
 	if *pp == nil {
-		p, e := g.openTab()
+		t, e := g.openTab()
 		if e != nil {
 			return "", e
 		}
-		*pp = p
+		*pp = t
 	}
-	page := (*pp).Context(ctx)
+	page := (*pp).page.Context(ctx)
 
 	// Dejar el formulario limpio: si hay resultado previo, "Nueva consulta".
 	if _, e := page.Eval(`() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().toLowerCase() === 'nueva consulta'); if (b) b.click(); }`); e != nil {
@@ -423,20 +434,26 @@ const formReadyJS = `() => document.querySelectorAll('input').length >= 2`
 
 // openTab abre una ventana propia (una pestaña en segundo plano se estrangula y el calendario
 // no avanza) y espera el formulario; ante un 503 recarga con espera creciente.
-func (g *Generator) openTab() (*rod.Page, error) {
+func (g *Generator) openTab() (*tab, error) {
 	loadMu.Lock()
 	defer loadMu.Unlock()
-	p, err := g.browser.Page(proto.TargetCreateTarget{URL: MSPURL, NewWindow: true})
+	ib, err := g.browser.Incognito() // contexto propio: cookies/sesión aisladas
 	if err != nil {
+		return nil, fmt.Errorf("contexto aislado: %w", err)
+	}
+	p, err := ib.Page(proto.TargetCreateTarget{URL: MSPURL, NewWindow: true})
+	if err != nil {
+		_ = ib.Close()
 		return nil, fmt.Errorf("open page: %w", err)
 	}
+	t := &tab{page: p, ctx: ib}
 	_ = proto.EmulationSetFocusEmulationEnabled{Enabled: true}.Call(p)
 	var last string
 	for try := 0; try < 8; try++ {
 		if try > 0 {
 			time.Sleep(time.Duration(try) * 1500 * time.Millisecond)
 			if err := p.Navigate(MSPURL); err != nil {
-				_ = p.Close()
+				t.close()
 				return nil, fmt.Errorf("navigate: %w", err)
 			}
 		}
@@ -447,13 +464,13 @@ func (g *Generator) openTab() (*rod.Page, error) {
 		}
 		if waitJS(cp, `() => (`+formReadyJS+`)() || (`+siteBusyJS+`)()`, 25*time.Second) {
 			if v, err := cp.Eval(formReadyJS); err == nil && v.Value.Bool() {
-				return p, nil
+				return t, nil
 			}
 			last = "el sitio respondió 503"
 			continue
 		}
 		last = "el formulario no apareció"
 	}
-	_ = p.Close()
+	t.close()
 	return nil, fmt.Errorf("no se pudo abrir el sitio: %s", last)
 }
