@@ -346,19 +346,26 @@ func (s *Server) processTramite(tramiteID int64, jobID string, browser *rod.Brow
 	// Descarga el PDF ORIGINAL que genera el sitio del MSP (blob del <embed>),
 	// sin reconstruirlo. Cada consulta abre su propia pestaña en Chromium.
 	gen := msp.NewGenerator(tramDir, browser)
-	for _, j := range jobs {
-		res := gen.GenerateOne(j.Cedula, j.Fecha, j.PDFNum)
+	specs := make([]msp.Job, len(jobs))
+	for i, j := range jobs {
+		specs[i] = msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum}
+	}
+	tabs := 3
+	if v, err := strconv.Atoi(os.Getenv("COBERTURA_TABS")); err == nil && v > 0 {
+		tabs = v
+	}
+	gen.GenerateBatch(specs, tabs, func(res msp.Result) {
 		if res.Error != nil {
-			fmt.Fprintf(os.Stderr, "[MSP] ❌ %s %s: %v\n", j.Cedula, j.Fecha, res.Error)
+			fmt.Fprintf(os.Stderr, "[MSP] ❌ %s %s: %v\n", res.Cedula, res.Fecha, res.Error)
 			s.updateJob(jobID, func(js *JobStatus) {
 				js.Failed++
 				js.Error = res.Error.Error()
 			})
-			continue
+			return
 		}
 		fmt.Fprintf(os.Stderr, "[MSP] ✅ PDF original: %s\n", res.PDFPath)
 		s.updateJob(jobID, func(js *JobStatus) { js.Completed++ })
-	}
+	})
 
 	s.updateJob(jobID, func(js *JobStatus) {
 		js.Status = "done"
