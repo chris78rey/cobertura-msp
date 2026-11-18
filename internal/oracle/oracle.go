@@ -79,8 +79,10 @@ func GetTramite(db *sql.DB, schema string, digTramite int64) (*Tramite, error) {
 	return t, nil
 }
 
+// calcTandas: una segunda tanda (consulta a la fecha de alta) solo tiene sentido si la fecha
+// de alta existe y es distinta de la fecha hasta; con la misma fecha el certificado sería idéntico.
 func calcTandas(t *Tramite) int {
-	if t.DIG_FECHA_ALTA == "" {
+	if t.DIG_FECHA_ALTA == "" || t.DIG_FECHA_ALTA == t.DIG_FECHA_HASTA {
 		return 1
 	}
 	return 2
