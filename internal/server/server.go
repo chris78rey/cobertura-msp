@@ -291,8 +291,11 @@ func (s *Server) runGeneration(tramites []int64, workers int) {
 			}
 			defer browser.Close()
 
+			// Un Generator por navegador: sus pestañas se reutilizan entre trámites.
+			gen := msp.NewGenerator(os.TempDir(), browser)
+			defer gen.CloseTabs()
 			for j := range jobsCh {
-				s.processTramite(j.tramite, j.id, browser)
+				s.processTramite(j.tramite, j.id, gen)
 			}
 		}(i + 1)
 	}
@@ -304,7 +307,7 @@ func (s *Server) runGeneration(tramites []int64, workers int) {
 	wg.Wait()
 }
 
-func (s *Server) processTramite(tramiteID int64, jobID string, browser *rod.Browser) {
+func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generator) {
 	// Usar la conexión Oracle del usuario si hay sesión
 	db := s.db
 	s.mu.Lock()
@@ -345,7 +348,7 @@ func (s *Server) processTramite(tramiteID int64, jobID string, browser *rod.Brow
 
 	// Descarga el PDF ORIGINAL que genera el sitio del MSP (blob del <embed>),
 	// sin reconstruirlo. Cada consulta abre su propia pestaña en Chromium.
-	gen := msp.NewGenerator(tramDir, browser)
+	gen.SetOutputDir(tramDir)
 	specs := make([]msp.Job, len(jobs))
 	for i, j := range jobs {
 		specs[i] = msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum}

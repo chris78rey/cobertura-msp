@@ -22,6 +22,8 @@ type Generator struct {
 	MaxRetries  int
 	browser     *rod.Browser
 	ownsBrowser bool
+	dryRun      bool        // solo pruebas: llena el formulario pero no consulta
+	slots       []*rod.Page // pestañas persistentes (se reutilizan entre trámites)
 }
 
 func NewGenerator(outputDir string, browser *rod.Browser) *Generator {
@@ -42,7 +44,23 @@ func (g *Generator) Start() error {
 	return nil
 }
 
+// SetOutputDir cambia el directorio donde se guardan los PDFs (las pestañas se conservan).
+func (g *Generator) SetOutputDir(dir string) {
+	os.MkdirAll(dir, 0755)
+	g.OutputDir = dir
+}
+
+func (g *Generator) CloseTabs() {
+	for i, p := range g.slots {
+		if p != nil {
+			_ = p.Close()
+			g.slots[i] = nil
+		}
+	}
+}
+
 func (g *Generator) Close() {
+	g.CloseTabs()
 	if g.ownsBrowser && g.browser != nil {
 		g.browser.Close()
 	}
@@ -96,25 +114,22 @@ func (g *Generator) GenerateBatch(jobs []Job, tabs int, onDone func(Result)) []R
 	if tabs > len(jobs) {
 		tabs = len(jobs)
 	}
+	for len(g.slots) < tabs {
+		g.slots = append(g.slots, nil)
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for t := 0; t < tabs; t++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			time.Sleep(time.Duration(id) * 400 * time.Millisecond) // arranque escalonado
-			var page *rod.Page
-			defer func() {
-				if page != nil {
-					_ = page.Close()
-				}
-			}()
+			page := &g.slots[id] // la pestaña sobrevive al lote
 			for {
 				i := int(next.Add(1)) - 1
 				if i >= len(jobs) {
 					return
 				}
-				r := g.runJob(&page, jobs[i])
+				r := g.runJob(page, jobs[i])
 				results[i] = r
 				if onDone != nil {
 					onDone(r)
@@ -181,14 +196,11 @@ func (g *Generator) tryJob(pp **rod.Page, j Job) (path string, err error) {
 	defer cancel()
 
 	if *pp == nil {
-		p, e := g.browser.Page(proto.TargetCreateTarget{URL: MSPURL})
+		p, e := g.openTab()
 		if e != nil {
-			return "", fmt.Errorf("open page: %w", e)
+			return "", e
 		}
 		*pp = p
-		if e := p.Context(ctx).WaitLoad(); e != nil {
-			return "", fmt.Errorf("wait load: %w", e)
-		}
 	}
 	page := (*pp).Context(ctx)
 
@@ -196,8 +208,13 @@ func (g *Generator) tryJob(pp **rod.Page, j Job) (path string, err error) {
 	if _, e := page.Eval(`() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().toLowerCase() === 'nueva consulta'); if (b) b.click(); }`); e != nil {
 		return "", fmt.Errorf("nueva consulta: %w", e)
 	}
-	if !waitJS(page, `() => !document.querySelector('embed[src^="blob:"]') && !document.querySelector('[role=dialog]') && document.querySelectorAll('input').length >= 2`, 15*time.Second) {
-		return "", errors.New("el formulario no quedó listo")
+	if !waitJS(page, `() => !document.querySelector('embed[src^="blob:"]') && !document.querySelector('[role=dialog]') && document.querySelectorAll('input').length >= 2`, 8*time.Second) {
+		st, _ := page.Eval(`() => 'inputs=' + document.querySelectorAll('input').length + ' embed=' + !!document.querySelector('embed') + ' dialog=' + (document.querySelector('[role=dialog]')?.innerText || '').replace(/\s+/g, ' ').slice(0, 120) + ' hidden=' + document.hidden + ' url=' + location.href + ' rs=' + document.readyState + ' html=' + document.documentElement.outerHTML.slice(0, 250)`)
+		estado := ""
+		if st != nil {
+			estado = st.Value.Str()
+		}
+		return "", fmt.Errorf("el formulario no quedó listo (%s)", estado)
 	}
 
 	if err := fillInput(page, 0, j.Cedula); err != nil {
@@ -210,6 +227,9 @@ func (g *Generator) tryJob(pp **rod.Page, j Job) (path string, err error) {
 	const consultarListo = `() => { const b = [...document.querySelectorAll('button')].find(b => b.innerText.trim().toLowerCase() === 'consultar'); return !!b && !b.disabled; }`
 	if !waitJS(page, consultarListo, 3*time.Second) {
 		return "", errors.New("botón Consultar deshabilitado")
+	}
+	if g.dryRun {
+		return "dry-run", nil
 	}
 	if _, e := page.Eval(`() => [...document.querySelectorAll('button')].find(b => b.innerText.trim().toLowerCase() === 'consultar').click()`); e != nil {
 		return "", fmt.Errorf("consultar click: %w", e)
@@ -314,27 +334,33 @@ func pickDateCalendar(page *rod.Page, fecha string) error {
 		return errors.New("el calendario no se abrió")
 	}
 
-	now := time.Now()
-	monthDelta := (targetYear-now.Year())*12 + targetMonth - int(now.Month())
-	arrowIndex := 0
-	if monthDelta > 0 {
-		arrowIndex = 1
-	} else {
-		monthDelta = -monthDelta
-	}
-	if monthDelta > 0 {
-		page.Eval(`(steps, arrowIndex) => {
-			const dialog = document.querySelector('.MuiDialog-root');
-			const arrows = dialog.querySelectorAll('.MuiPickersArrowSwitcher-root svg');
-			if (arrows.length < 2) return;
-			const button = arrows[arrowIndex].closest('button');
-			for (let i = 0; i < steps; i++) button?.click();
-		}`, monthDelta, arrowIndex)
-		time.Sleep(150 * time.Millisecond)
+	// Navegar según el mes que MUESTRA el calendario (no se asume cuál es).
+	for step := 0; ; step++ {
+		hdr := calendarHeader(page)
+		y, m, ok := parseMonthYear(hdr)
+		if !ok {
+			return fmt.Errorf("no se pudo leer el mes del calendario (%q)", hdr)
+		}
+		diff := (targetYear-y)*12 + targetMonth - m
+		if diff == 0 {
+			break
+		}
+		if step >= 60 {
+			return errors.New("no se pudo llegar al mes pedido")
+		}
+		arrow := 0
+		if diff > 0 {
+			arrow = 1
+		}
+		page.Eval(`(arrow) => {
+			const arrows = document.querySelector('.MuiDialog-root').querySelectorAll('.MuiPickersArrowSwitcher-root svg');
+			if (arrows.length >= 2) arrows[arrow].closest('button')?.click();
+		}`, arrow)
+		waitJS(page, fmt.Sprintf(`() => (document.querySelector('.MuiDialog-root')?.innerText || '') !== '' && %s() !== %q`, calendarHeaderJSFn, hdr), 2*time.Second)
 	}
 	page.Eval(`(day) => {
 		const dialog = document.querySelector('.MuiDialog-root');
-		for (const btn of dialog.querySelectorAll('button')) {
+		for (const btn of dialog.querySelectorAll('.MuiPickersDay-root, button')) {
 			if (btn.textContent.trim() === day) { btn.click(); return; }
 		}
 	}`, targetDay)
@@ -360,4 +386,74 @@ func pickDateCalendar(page *rod.Page, fecha string) error {
 		return fmt.Errorf("fecha elegida %q != %q", got, fecha)
 	}
 	return nil
+}
+
+const calendarHeaderJSFn = `(() => { const d = document.querySelector('.MuiDialog-root'); if (!d) return ''; const h = d.querySelector('.MuiPickersCalendarHeader-label, .MuiPickersCalendarHeader-labelContainer'); const t = (h ? h.innerText : d.innerText).toLowerCase(); const m = t.match(/(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|january|february|march|april|may|june|july|august|september|october|november|december)\s*(?:de\s*)?(\d{4})/); return m ? m[1] + ' ' + m[2] : ''; })`
+
+func calendarHeader(page *rod.Page) string {
+	v, err := page.Eval("() => " + calendarHeaderJSFn + "()")
+	if err != nil {
+		return ""
+	}
+	return v.Value.Str()
+}
+
+var meses = map[string]int{
+	"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
+	"septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
+	"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7, "august": 8,
+	"september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+func parseMonthYear(h string) (year, month int, ok bool) {
+	f := strings.Fields(h)
+	if len(f) != 2 {
+		return 0, 0, false
+	}
+	m, found := meses[f[0]]
+	y, err := strconv.Atoi(f[1])
+	return y, m, found && err == nil
+}
+
+// El sitio responde 503 si varias páginas cargan a la vez: las cargas se hacen de a una.
+var loadMu sync.Mutex
+
+const siteBusyJS = `() => /^\s*503|Temporarily Unavailable|Too Many Requests|^\s*502|^\s*504/i.test(document.title)`
+const formReadyJS = `() => document.querySelectorAll('input').length >= 2`
+
+// openTab abre una ventana propia (una pestaña en segundo plano se estrangula y el calendario
+// no avanza) y espera el formulario; ante un 503 recarga con espera creciente.
+func (g *Generator) openTab() (*rod.Page, error) {
+	loadMu.Lock()
+	defer loadMu.Unlock()
+	p, err := g.browser.Page(proto.TargetCreateTarget{URL: MSPURL, NewWindow: true})
+	if err != nil {
+		return nil, fmt.Errorf("open page: %w", err)
+	}
+	_ = proto.EmulationSetFocusEmulationEnabled{Enabled: true}.Call(p)
+	var last string
+	for try := 0; try < 8; try++ {
+		if try > 0 {
+			time.Sleep(time.Duration(try) * 1500 * time.Millisecond)
+			if err := p.Navigate(MSPURL); err != nil {
+				_ = p.Close()
+				return nil, fmt.Errorf("navigate: %w", err)
+			}
+		}
+		cp := p.Timeout(40 * time.Second)
+		if err := cp.WaitLoad(); err != nil {
+			last = "wait load: " + err.Error()
+			continue
+		}
+		if waitJS(cp, `() => (`+formReadyJS+`)() || (`+siteBusyJS+`)()`, 25*time.Second) {
+			if v, err := cp.Eval(formReadyJS); err == nil && v.Value.Bool() {
+				return p, nil
+			}
+			last = "el sitio respondió 503"
+			continue
+		}
+		last = "el formulario no apareció"
+	}
+	_ = p.Close()
+	return nil, fmt.Errorf("no se pudo abrir el sitio: %s", last)
 }

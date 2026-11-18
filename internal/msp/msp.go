@@ -182,6 +182,9 @@ func savePDF(page *rod.Page, path string) (string, error) {
 		if tail := pdfBytes[max(0, len(pdfBytes)-1024):]; !bytes.Contains(tail, []byte("%%EOF")) {
 			return "", fmt.Errorf("PDF truncado (sin %%%%EOF)")
 		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return "", fmt.Errorf("mkdir: %w", err)
+		}
 		if err := os.WriteFile(path, pdfBytes, 0644); err != nil {
 			return "", fmt.Errorf("write: %w", err)
 		}
