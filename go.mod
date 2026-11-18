@@ -8,7 +8,6 @@ require (
 )
 
 require (
-	github.com/jung-kurt/gofpdf v1.16.2 // indirect
 	github.com/ysmood/fetchup v0.2.4 // indirect
 	github.com/ysmood/goob v0.4.0 // indirect
 	github.com/ysmood/got v0.40.0 // indirect

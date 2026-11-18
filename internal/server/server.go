@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -344,81 +343,21 @@ func (s *Server) processTramite(tramiteID int64, jobID string, browser *rod.Brow
 		js.Status = "running"
 	})
 
-	// Usar generate_pdf.js directamente (mismo método que cobertura_integrada)
-	nodeDir := os.Getenv("COBERTURA_NODE_PROJECT_DIR")
-	if nodeDir == "" {
-		nodeDir = filepath.Join(os.Getenv("HOME"), "codex_projects", "cobertura")
-	}
-	genScript := filepath.Join(nodeDir, "scripts", "generate_pdf.js")
-
-	var lastErr string
+	// Descarga el PDF ORIGINAL que genera el sitio del MSP (blob del <embed>),
+	// sin reconstruirlo. Cada consulta abre su propia pestaña en Chromium.
+	gen := msp.NewGenerator(tramDir, browser)
 	for _, j := range jobs {
-		outputName := fmt.Sprintf("CC_%02d", j.PDFNum)
-
-		// Convertir fecha de DD-MM-YYYY (Oracle) a YYYY-MM-DD (Node)
-		fechaNode := j.Fecha
-		if parts := strings.Split(j.Fecha, "-"); len(parts) == 3 {
-			fechaNode = parts[2] + "-" + parts[1] + "-" + parts[0]
-		}
-
-		cmd := exec.Command("node", genScript,
-			"--cedula", j.Cedula,
-			"--fecha", fechaNode,
-			"--output_name", outputName,
-			"--output_dir", tramDir,
-		)
-		cmd.Dir = nodeDir
-		cmd.Env = append(os.Environ(), "COBERTURA_TLS_INSECURE=true")
-
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[NODE] Error generate_pdf.js (%s): %v\n%s\n", j.Cedula, err, string(output[:min(300, len(output))]))
-			// Fallback a Chromium
-			gen := msp.NewGenerator(tramDir, browser)
-			chrResult := gen.GenerateOne(j.Cedula, j.Fecha, j.PDFNum)
-			if chrResult.Error != nil {
-				s.updateJob(jobID, func(js *JobStatus) {
-					js.Failed++
-					lastErr = chrResult.Error.Error()
-					js.Error = lastErr
-				})
-			} else {
-				s.updateJob(jobID, func(js *JobStatus) { js.Completed++ })
-			}
-			continue
-		}
-
-		// Buscar el PDF generado y renombrarlo si es necesario
-		pdfPath := filepath.Join(tramDir, outputName+".pdf")
-		if _, err := os.Stat(pdfPath); os.IsNotExist(err) {
-			// Buscar cualquier PDF en el directorio
-			entries, _ := os.ReadDir(tramDir)
-			for _, e := range entries {
-				if strings.HasSuffix(e.Name(), ".pdf") && e.Name() != outputName+".pdf" {
-					os.Rename(filepath.Join(tramDir, e.Name()), pdfPath)
-					break
-				}
-			}
-		}
-
-		if _, err := os.Stat(pdfPath); err == nil {
-			fmt.Fprintf(os.Stderr, "[NODE] ✅ PDF: %s\n", pdfPath)
-			s.updateJob(jobID, func(js *JobStatus) { js.Completed++ })
-			// Borrar JSONs residuales
-			entries, _ := os.ReadDir(tramDir)
-			for _, e := range entries {
-				if strings.HasSuffix(e.Name(), ".json") {
-					os.Remove(filepath.Join(tramDir, e.Name()))
-				}
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "[NODE] ❌ No se encontró PDF para %s\n", j.Cedula)
+		res := gen.GenerateOne(j.Cedula, j.Fecha, j.PDFNum)
+		if res.Error != nil {
+			fmt.Fprintf(os.Stderr, "[MSP] ❌ %s %s: %v\n", j.Cedula, j.Fecha, res.Error)
 			s.updateJob(jobID, func(js *JobStatus) {
 				js.Failed++
-				lastErr = "no se generó PDF"
-				js.Error = lastErr
+				js.Error = res.Error.Error()
 			})
+			continue
 		}
+		fmt.Fprintf(os.Stderr, "[MSP] ✅ PDF original: %s\n", res.PDFPath)
+		s.updateJob(jobID, func(js *JobStatus) { js.Completed++ })
 	}
 
 	s.updateJob(jobID, func(js *JobStatus) {

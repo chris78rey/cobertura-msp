@@ -1,14 +1,17 @@
 package msp
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -173,6 +176,7 @@ func (g *Generator) GenerateAll(cedulas, fechas []string, pdfStart int) []Result
 func (g *Generator) generateOneOnPage(page *rod.Page, cedula, fecha string, pdfNum int) Result {
 	r := Result{Cedula: cedula, Fecha: fecha, PDFNum: pdfNum}
 	for attempt := 1; attempt <= g.MaxRetries; attempt++ {
+		waitPause()
 		r.Retries = attempt
 		pdfPath, err := g.tryGenerateOnPage(page, cedula, fecha, pdfNum)
 		if err == nil {
@@ -200,14 +204,29 @@ type Result struct {
 
 func (g *Generator) GenerateOne(cedula, fecha string, pdfNum int) *Result {
 	r := &Result{Cedula: cedula, Fecha: fecha, PDFNum: pdfNum}
+	esperasLimite := 0
 	for attempt := 1; attempt <= g.MaxRetries; attempt++ {
+		waitPause()
 		r.Retries = attempt
 		pdfPath, err := g.tryGenerate(cedula, fecha, pdfNum)
 		if err == nil {
 			r.PDFPath = pdfPath
+			r.Error = nil
 			return r
 		}
 		r.Error = err
+		var le *LimitError
+		if errors.As(err, &le) {
+			// Límite del sitio: esperar (pausa global) y NO contar como intento.
+			esperasLimite++
+			if esperasLimite > maxEsperasLimite {
+				r.Error = fmt.Errorf("límite del sitio persistente: %s", le.Msg)
+				return r
+			}
+			registerPause(le.Msg)
+			attempt--
+			continue
+		}
 		time.Sleep(2 * time.Second)
 	}
 	return r
@@ -318,34 +337,7 @@ func (g *Generator) tryGenerate(cedula, fecha string, pdfNum int) (retPath strin
 		return "", fmt.Errorf("consultar click: %w", err)
 	}
 
-	// Esperar a que el MSP procese (polling cada 1s, máximo 15s)
-	fmt.Fprintf(os.Stderr, "[MSP] Esperando respuesta del MSP...\n")
-	var lastStatus string
-	for i := 0; i < 15; i++ {
-		time.Sleep(1 * time.Second)
-		status, err := page.Eval(`() => {
-			const embed = document.querySelector('embed');
-			if (embed && embed.src && embed.src.startsWith('blob:')) return 'PDF_FOUND';
-			const body = document.body.innerText || '';
-			if (body.includes('no registra') || body.includes('No se encontr')) return 'NO_DATA';
-			return 'WAIT';
-		}`)
-		if err != nil {
-			lastStatus = "EVAL_ERR"
-			continue
-		}
-		lastStatus = status.Value.Str()
-		if lastStatus == "PDF_FOUND" {
-			pdfPath := filepath.Join(g.OutputDir, fmt.Sprintf("CC_%02d.pdf", pdfNum))
-			return savePDF(page, pdfPath)
-		}
-		if lastStatus == "NO_DATA" {
-			return "", fmt.Errorf("no data")
-		}
-		fmt.Fprintf(os.Stderr, "[MSP]   ... esperando (%ds)\n", i+1)
-	}
-
-	return "", fmt.Errorf("timeout esperando MSP (último estado: %s)", lastStatus)
+	return g.pollMSP(page, pdfNum)
 }
 
 // tryGenerateOnPage es igual a tryGenerate pero reutiliza una página ya abierta
@@ -443,15 +435,66 @@ func (g *Generator) tryGenerateOnPage(page *rod.Page, cedula, fecha string, pdfN
 		return "", fmt.Errorf("consultar click: %w", err)
 	}
 
-	// Polling esperando respuesta del MSP
+	return g.pollMSP(page, pdfNum)
+}
+
+// LimitError: el sitio del MSP rechazó la consulta por límite de consultas.
+type LimitError struct{ Msg string }
+
+func (e *LimitError) Error() string { return "límite de consultas del sitio: " + e.Msg }
+
+// Pausa global (ms epoch): cuando el sitio pone límite se frena a TODOS los workers.
+var pauseUntilMs atomic.Int64
+
+func waitPause() {
+	for {
+		d := pauseUntilMs.Load() - time.Now().UnixMilli()
+		if d <= 0 {
+			return
+		}
+		time.Sleep(minDur(time.Duration(d)*time.Millisecond, time.Second))
+	}
+}
+
+func minDur(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// registerPause fija la pausa global según el mensaje ("1 hora" -> 61 min; si no, 135 s).
+func registerPause(msg string) time.Duration {
+	dur := 135 * time.Second
+	if strings.Contains(msg, "1 hora") {
+		dur = 61 * time.Minute
+	}
+	until := time.Now().Add(dur).UnixMilli()
+	for {
+		cur := pauseUntilMs.Load()
+		if until <= cur {
+			return dur
+		}
+		if pauseUntilMs.CompareAndSwap(cur, until) {
+			fmt.Fprintf(os.Stderr, "[MSP] LÍMITE del sitio: %q -> pauso todo %v\n", msg, dur)
+			return dur
+		}
+	}
+}
+
+const maxEsperasLimite = 5
+
+// pollMSP espera la respuesta del MSP (máx 15s) y guarda el PDF original si llegó.
+func (g *Generator) pollMSP(page *rod.Page, pdfNum int) (string, error) {
 	fmt.Fprintf(os.Stderr, "[MSP] Esperando respuesta del MSP...\n")
 	var lastStatus string
 	for i := 0; i < 15; i++ {
 		time.Sleep(1 * time.Second)
 		status, err := page.Eval(`() => {
+			const body = document.body.innerText || '';
+			if (/mite de consultas/i.test(body)) return 'LIMIT:' + body.replace(/\s+/g, ' ').trim().slice(0, 300);
 			const embed = document.querySelector('embed');
 			if (embed && embed.src && embed.src.startsWith('blob:')) return 'PDF_FOUND';
-			const body = document.body.innerText || '';
 			if (body.includes('no registra') || body.includes('No se encontr')) return 'NO_DATA';
 			return 'WAIT';
 		}`)
@@ -460,16 +503,16 @@ func (g *Generator) tryGenerateOnPage(page *rod.Page, cedula, fecha string, pdfN
 			continue
 		}
 		lastStatus = status.Value.Str()
-		if lastStatus == "PDF_FOUND" {
-			pdfPath := filepath.Join(g.OutputDir, fmt.Sprintf("CC_%02d.pdf", pdfNum))
-			return savePDF(page, pdfPath)
-		}
-		if lastStatus == "NO_DATA" {
+		switch {
+		case lastStatus == "PDF_FOUND":
+			return savePDF(page, filepath.Join(g.OutputDir, fmt.Sprintf("CC_%02d.pdf", pdfNum)))
+		case lastStatus == "NO_DATA":
 			return "", fmt.Errorf("no data")
+		case strings.HasPrefix(lastStatus, "LIMIT:"):
+			return "", &LimitError{Msg: strings.TrimPrefix(lastStatus, "LIMIT:")}
 		}
 		fmt.Fprintf(os.Stderr, "[MSP]   ... esperando (%ds)\n", i+1)
 	}
-
 	return "", fmt.Errorf("timeout esperando MSP (último estado: %s)", lastStatus)
 }
 
@@ -498,6 +541,12 @@ func savePDF(page *rod.Page, path string) (string, error) {
 		pdfBytes, err := base64.StdEncoding.DecodeString(parts[1])
 		if err != nil {
 			return "", fmt.Errorf("decode: %w", err)
+		}
+		if len(pdfBytes) < 1000 || !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
+			return "", fmt.Errorf("el blob descargado no es un PDF (%d bytes)", len(pdfBytes))
+		}
+		if tail := pdfBytes[max(0, len(pdfBytes)-1024):]; !bytes.Contains(tail, []byte("%%EOF")) {
+			return "", fmt.Errorf("PDF truncado (sin %%%%EOF)")
 		}
 		if err := os.WriteFile(path, pdfBytes, 0644); err != nil {
 			return "", fmt.Errorf("write: %w", err)
