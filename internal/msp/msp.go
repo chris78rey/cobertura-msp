@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,24 @@ func registerPause(msg string) time.Duration {
 
 const maxEsperasLimite = 5
 
+// El certificado del MSP lleva 3 imágenes (logo MSP, escudo, logo RPIS). Si alguna no cargó,
+// el sitio genera el PDF igual pero sin ella: se rechaza para que la consulta se reintente.
+const expectedPDFImages = 3
+
+var pdfImageRe = regexp.MustCompile(`/Subtype\s*/Image\b`)
+
+// countPDFImages cuenta los objetos imagen del PDF (react-pdf los escribe sin comprimir).
+func countPDFImages(pdf []byte) int {
+	return len(pdfImageRe.FindAll(pdf, -1))
+}
+
+// MissingImagesError: el PDF llegó completo pero sin todos los logos.
+type MissingImagesError struct{ Got int }
+
+func (e *MissingImagesError) Error() string {
+	return fmt.Sprintf("PDF sin logos: %d de %d imágenes", e.Got, expectedPDFImages)
+}
+
 func savePDF(page *rod.Page, path string) (string, error) {
 	b64Result, err := page.Eval(`async () => {
 		const embed = document.querySelector('embed');
@@ -181,6 +200,9 @@ func savePDF(page *rod.Page, path string) (string, error) {
 		}
 		if tail := pdfBytes[max(0, len(pdfBytes)-1024):]; !bytes.Contains(tail, []byte("%%EOF")) {
 			return "", fmt.Errorf("PDF truncado (sin %%%%EOF)")
+		}
+		if n := countPDFImages(pdfBytes); n < expectedPDFImages {
+			return "", &MissingImagesError{Got: n}
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return "", fmt.Errorf("mkdir: %w", err)
