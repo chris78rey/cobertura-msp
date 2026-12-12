@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"cobertura_msp/internal/msp"
 	"cobertura_msp/internal/oracle"
 	"cobertura_msp/internal/server"
 )
@@ -22,7 +23,20 @@ func main() {
 	schema := flag.String("schema", "digitalizacion", "Schema Oracle")
 	password := flag.String("password", "digitalizacion", "Password Oracle")
 	noOpen := flag.Bool("no-open", false, "No abrir navegador automáticamente")
+	val := msp.DefaultValidacion()
+	flag.Float64Var(&val.Umbral, "umbral-nombre", val.Umbral, "Puntaje mínimo (0 a 1) del nombre del PDF contra el de Oracle para aceptarlo")
+	flag.Float64Var(&val.UmbralRevisar, "umbral-revisar", val.UmbralRevisar, "Por debajo de este puntaje el PDF aceptado queda marcado como REVISAR")
+	flag.IntVar(&val.MaxRechazos, "intentos-nombre", val.MaxRechazos, "Intentos cuando el nombre del PDF no corresponde, antes de reportar error")
+	recargar := flag.Bool("recargar", false, "Recargar la misma ventana entre consultas en vez de abrir una nueva (más rápido, menos aislado)")
+	sinCacheLogos := flag.Bool("sin-cache-logos", false, "No entregar los logos del certificado desde la memoria del programa (dejar que la página los baje del sitio)")
 	flag.Parse()
+	if val.MaxRechazos < 1 {
+		val.MaxRechazos = 1
+	}
+	if err := msp.CheckPDFTools(); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		os.Exit(1)
+	}
 
 	conn := oracle.ConnParams{
 		Hosts:   strings.Split(*hosts, ","),
@@ -48,6 +62,7 @@ func main() {
 	os.MkdirAll(*outDir, 0755)
 
 	srv := server.New(db, *schema, *outDir)
+	srv.Validacion, srv.Recargar, srv.SinCacheLogos = val, *recargar, *sinCacheLogos
 	fmt.Fprintf(srv.LogWriter(), "[INIT] Servidor iniciando...\n")
 
 	addr := fmt.Sprintf(":%d", *port)

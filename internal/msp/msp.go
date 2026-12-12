@@ -169,7 +169,9 @@ func (e *MissingImagesError) Error() string {
 	return fmt.Sprintf("PDF sin logos: %d de %d imágenes", e.Got, expectedPDFImages)
 }
 
-func savePDF(page *rod.Page, path string) (string, error) {
+// fetchPDF descarga el PDF que muestra la página (blob del <embed>) y comprueba que esté
+// completo y con sus logos. No lo guarda: antes hay que validar a quién pertenece.
+func fetchPDF(page *rod.Page) ([]byte, error) {
 	b64Result, err := page.Eval(`async () => {
 		const embed = document.querySelector('embed');
 		const resp = await fetch(embed.src);
@@ -183,36 +185,30 @@ func savePDF(page *rod.Page, path string) (string, error) {
 		return 'SIZE:' + blob.size + '|' + b64.substring(comma + 1);
 	}`)
 	if err != nil {
-		return "", fmt.Errorf("read blob: %w", err)
+		return nil, fmt.Errorf("read blob: %w", err)
 	}
 	b64Str := b64Result.Value.Str()
 	if len(b64Str) > 5 && b64Str[:5] == "SIZE:" {
 		parts := strings.SplitN(b64Str, "|", 2)
 		if len(parts) != 2 {
-			return "", fmt.Errorf("malformed b64")
+			return nil, fmt.Errorf("malformed b64")
 		}
 		pdfBytes, err := base64.StdEncoding.DecodeString(parts[1])
 		if err != nil {
-			return "", fmt.Errorf("decode: %w", err)
+			return nil, fmt.Errorf("decode: %w", err)
 		}
 		if len(pdfBytes) < 1000 || !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
-			return "", fmt.Errorf("el blob descargado no es un PDF (%d bytes)", len(pdfBytes))
+			return nil, fmt.Errorf("el blob descargado no es un PDF (%d bytes)", len(pdfBytes))
 		}
 		if tail := pdfBytes[max(0, len(pdfBytes)-1024):]; !bytes.Contains(tail, []byte("%%EOF")) {
-			return "", fmt.Errorf("PDF truncado (sin %%%%EOF)")
+			return nil, fmt.Errorf("PDF truncado (sin %%%%EOF)")
 		}
 		if n := countPDFImages(pdfBytes); n < expectedPDFImages {
-			return "", &MissingImagesError{Got: n}
+			return nil, &MissingImagesError{Got: n}
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return "", fmt.Errorf("mkdir: %w", err)
-		}
-		if err := os.WriteFile(path, pdfBytes, 0644); err != nil {
-			return "", fmt.Errorf("write: %w", err)
-		}
-		return path, nil
+		return pdfBytes, nil
 	}
-	return "", fmt.Errorf("unexpected: %s", b64Str[:min(50, len(b64Str))])
+	return nil, fmt.Errorf("unexpected: %s", b64Str[:min(50, len(b64Str))])
 }
 
 func min(a, b int) int {

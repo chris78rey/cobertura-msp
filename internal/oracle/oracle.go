@@ -18,6 +18,7 @@ type ConnParams struct {
 
 type Tramite struct {
 	DIG_TRAMITE        int64
+	DIG_HC             sql.NullInt64 // historia clínica (solo la carga GetTramite)
 	DIG_CEDULA         string
 	DIG_DEPENDIENTE_01 string
 	DIG_DEPENDIENTE_02 string
@@ -49,7 +50,7 @@ func Connect(p ConnParams) (*sql.DB, error) {
 
 func GetTramite(db *sql.DB, schema string, digTramite int64) (*Tramite, error) {
 	q := fmt.Sprintf(`SELECT DIG_TRAMITE, DIG_CEDULA, DIG_DEPENDIENTE_01, DIG_DEPENDIENTE_02,
-		DIG_MENOR_EDAD, DIG_FECHA_PLANILLA, DIG_FECHA_HASTA, DIG_FECHA_ALTA
+		DIG_MENOR_EDAD, DIG_FECHA_PLANILLA, DIG_FECHA_HASTA, DIG_FECHA_ALTA, DIG_HC
 		FROM %s.digitalizacion WHERE DIG_TRAMITE = :1`, schema)
 
 	t := &Tramite{}
@@ -57,7 +58,7 @@ func GetTramite(db *sql.DB, schema string, digTramite int64) (*Tramite, error) {
 	var planilla, hasta, alta sql.NullTime
 	err := db.QueryRow(q, digTramite).Scan(
 		&t.DIG_TRAMITE, &t.DIG_CEDULA, &dep01, &dep02,
-		&t.DIG_MENOR_EDAD, &planilla, &hasta, &alta)
+		&t.DIG_MENOR_EDAD, &planilla, &hasta, &alta, &t.DIG_HC)
 	if err != nil {
 		return nil, fmt.Errorf("trámite %d no encontrado: %w", digTramite, err)
 	}

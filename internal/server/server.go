@@ -35,6 +35,11 @@ type Server struct {
 	warmBrowser   *rod.Browser
 	warmMu        sync.Mutex
 	sessions      *oracle.SessionManager
+
+	// Validacion y Recargar se pasan a cada msp.Generator (ver main.go).
+	Validacion    msp.ValidacionCfg
+	Recargar      bool
+	SinCacheLogos bool
 }
 
 type logBuffer struct {
@@ -74,10 +79,13 @@ type JobStatus struct {
 	FinishedAt string `json:"finished_at,omitempty"`
 	ClientID   string `json:"client_id"`
 	Token      string `json:"token,omitempty"`
+	// Avisos: PDFs aceptados que conviene revisar (nombre dudoso, sin referencia, forzado...).
+	Avisos       []string `json:"avisos,omitempty"`
+	ForzarNombre bool     `json:"forzar_nombre,omitempty"`
 }
 
 func New(db *sql.DB, schema, outDir string) *Server {
-	return &Server{db: db, schema: schema, outDir: outDir, jobs: make(map[string]*JobStatus), logBuf: newLogBuffer(), downloadCount: make(map[string]int), sessions: oracle.NewSessionManager()}
+	return &Server{db: db, schema: schema, outDir: outDir, jobs: make(map[string]*JobStatus), logBuf: newLogBuffer(), downloadCount: make(map[string]int), sessions: oracle.NewSessionManager(), Validacion: msp.DefaultValidacion()}
 }
 
 func (s *Server) Start(addr string) error {
@@ -193,6 +201,9 @@ type GenRequest struct {
 	Workers  int     `json:"workers"`
 	ClientID string  `json:"client_id"`
 	Token    string  `json:"token"`
+	// ForzarNombre: aceptar los PDF aunque su nombre no coincida con Oracle. Solo para
+	// trámites ya revisados a mano; no lo envía la página web.
+	ForzarNombre bool `json:"forzar_nombre"`
 }
 
 func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +245,7 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	for _, t := range req.Tramites {
 		id := fmt.Sprintf("%s_%d_%d", req.ClientID, t, time.Now().UnixNano())
 		s.mu.Lock()
-		s.jobs[id] = &JobStatus{ID: id, Tramite: t, Status: "pending", StartedAt: time.Now().Format(time.RFC3339), ClientID: req.ClientID, Token: req.Token}
+		s.jobs[id] = &JobStatus{ID: id, Tramite: t, Status: "pending", StartedAt: time.Now().Format(time.RFC3339), ClientID: req.ClientID, Token: req.Token, ForzarNombre: req.ForzarNombre}
 		s.mu.Unlock()
 		jobIDs = append(jobIDs, id)
 	}
@@ -291,8 +302,9 @@ func (s *Server) runGeneration(tramites []int64, workers int) {
 			}
 			defer browser.Close()
 
-			// Un Generator por navegador: sus pestañas se reutilizan entre trámites.
+			// Un Generator por navegador. Cada consulta abre su propia página (no se reutiliza).
 			gen := msp.NewGenerator(os.TempDir(), browser)
+			gen.Validacion, gen.Recargar, gen.SinCacheLogos = s.Validacion, s.Recargar, s.SinCacheLogos
 			defer gen.CloseTabs()
 			for j := range jobsCh {
 				s.processTramite(j.tramite, j.id, gen)
@@ -310,10 +322,14 @@ func (s *Server) runGeneration(tramites []int64, workers int) {
 func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generator) {
 	// Usar la conexión Oracle del usuario si hay sesión
 	db := s.db
+	forzar := false
 	s.mu.Lock()
-	if js, ok := s.jobs[jobID]; ok && js.Token != "" {
-		if session := s.sessions.GetSession(js.Token); session != nil {
-			db = session.DB
+	if js, ok := s.jobs[jobID]; ok {
+		forzar = js.ForzarNombre
+		if js.Token != "" {
+			if session := s.sessions.GetSession(js.Token); session != nil {
+				db = session.DB
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -329,6 +345,7 @@ func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generato
 	}
 
 	jobs := tr.BuildJobs()
+	refs := s.nombresRef(db, tr)
 	tramDir := filepath.Join(s.outDir, fmt.Sprintf("%d", tramiteID))
 	os.MkdirAll(tramDir, 0755)
 	// Regenerar siempre con las fechas actuales de Oracle y eliminar PDFs
@@ -347,11 +364,21 @@ func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generato
 	})
 
 	// Descarga el PDF ORIGINAL que genera el sitio del MSP (blob del <embed>),
-	// sin reconstruirlo. Cada consulta abre su propia pestaña en Chromium.
+	// sin reconstruirlo. Cada consulta abre su propia ventana en Chromium y el PDF solo se
+	// guarda si su nombre corresponde a la persona consultada.
 	gen.SetOutputDir(tramDir)
 	specs := make([]msp.Job, len(jobs))
 	for i, j := range jobs {
-		specs[i] = msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum}
+		spec := msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum, Tramite: tramiteID, ForzarNombre: forzar}
+		for ced := range refs {
+			r := refs[ced]
+			if ced == j.Cedula {
+				spec.Ref = &r
+			} else {
+				spec.Otros = append(spec.Otros, r)
+			}
+		}
+		specs[i] = spec
 	}
 	tabs := 3
 	if v, err := strconv.Atoi(os.Getenv("COBERTURA_TABS")); err == nil && v > 0 {
@@ -359,21 +386,44 @@ func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generato
 	}
 	gen.GenerateBatch(specs, tabs, func(res msp.Result) {
 		if res.Error != nil {
-			fmt.Fprintf(os.Stderr, "[MSP] ❌ %s %s: %v\n", res.Cedula, res.Fecha, res.Error)
+			fmt.Fprintf(os.Stderr, "[MSP] ❌ trámite %d CC_%02d (%s): %v\n", tramiteID, res.PDFNum, res.Fecha, res.Error)
 			s.updateJob(jobID, func(js *JobStatus) {
 				js.Failed++
-				js.Error = res.Error.Error()
+				js.Error = fmt.Sprintf("CC_%02d: %v", res.PDFNum, res.Error)
 			})
 			return
 		}
-		fmt.Fprintf(os.Stderr, "[MSP] ✅ PDF original: %s\n", res.PDFPath)
-		s.updateJob(jobID, func(js *JobStatus) { js.Completed++ })
+		fmt.Fprintf(os.Stderr, "[MSP] ✅ PDF original: %s (nombre: %s)\n", res.PDFPath, res.Validacion)
+		s.updateJob(jobID, func(js *JobStatus) {
+			js.Completed++
+			if res.Validacion != msp.ValCoincide {
+				js.Avisos = append(js.Avisos, fmt.Sprintf("CC_%02d: %s", res.PDFNum, res.Validacion))
+			}
+		})
 	})
 
 	s.updateJob(jobID, func(js *JobStatus) {
 		js.Status = "done"
 		js.FinishedAt = time.Now().Format(time.RFC3339)
 	})
+}
+
+// nombresRef lee de Oracle el nombre de referencia de cada persona del trámite. Usa la
+// conexión del usuario y, si no puede (p. ej. sin permiso sobre SIS), la del servicio. Si
+// ninguna funciona, los PDF se aceptan "sin referencia" y queda registrado.
+func (s *Server) nombresRef(db *sql.DB, tr *oracle.Tramite) map[string]msp.RefNombre {
+	refs, err := oracle.GetNombresRef(db, tr)
+	if err != nil && db != s.db {
+		refs, err = oracle.GetNombresRef(s.db, tr)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[MSP] AVISO trámite %d: no se pudieron leer los nombres de referencia: %v\n", tr.DIG_TRAMITE, err)
+	}
+	out := make(map[string]msp.RefNombre, len(refs))
+	for ced, n := range refs {
+		out[ced] = msp.RefNombre{Cedula: ced, Paterno: n.Paterno, Materno: n.Materno, Primer: n.Primer, Segundo: n.Segundo, Libre: n.Libre}
+	}
+	return out
 }
 
 func min(a, b int) int {
