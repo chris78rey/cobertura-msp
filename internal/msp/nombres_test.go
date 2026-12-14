@@ -189,3 +189,26 @@ func TestTextoPDFIlegibleEsError(t *testing.T) {
 		t.Error("un PDF ilegible debe dar error, no un texto vacío")
 	}
 }
+
+func TestServicioNoDisponible(t *testing.T) {
+	malos := []string{
+		"IESS\nServicio no disponible\nServicio no disponible",
+		"ISSFA   SERVICIO   NO\nDISPONIBLE",
+		"servicio\tno disponible",
+	}
+	for _, s := range malos {
+		if !servicioNoDisponible(s) {
+			t.Errorf("no detectó «Servicio no disponible» en %q", s)
+		}
+	}
+	buenos := []string{
+		"",
+		"CONSULTA DE COBERTURA DE SALUD\nPERSONA DE PRUEBA\nIESS\nSin cobertura",
+		"El servicio está disponible",
+	}
+	for _, s := range buenos {
+		if servicioNoDisponible(s) {
+			t.Errorf("marcó como «Servicio no disponible» un texto que no lo dice: %q", s)
+		}
+	}
+}

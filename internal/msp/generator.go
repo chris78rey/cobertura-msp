@@ -293,11 +293,18 @@ func todasIguales(v []string) bool {
 }
 
 // validarPDF lee el nombre impreso en el PDF y decide si corresponde a la persona del job.
-// Un PDF que no se puede leer es un error (se reintenta); un PDF sin nombre se acepta.
+// Un PDF que no se puede leer, o que dice «Servicio no disponible», es un error (se reintenta);
+// un PDF sin nombre se acepta.
 func (g *Generator) validarPDF(pdf []byte, j Job, sl *slot) (veredicto, string, error) {
 	texto, err := textoPDF(pdf)
 	if err != nil {
 		return veredicto{}, "", fmt.Errorf("no se pudo leer el PDF para validarlo: %w", err)
+	}
+	// El portal a veces no logra consultar a una institución (casi siempre el IESS) y entrega
+	// el certificado con «Servicio no disponible» y sin nombre: no sirve como descargo, así que
+	// no se guarda y se reintenta como cualquier otro error.
+	if servicioNoDisponible(texto) {
+		return veredicto{}, "", ErrServicioNoDisponible
 	}
 	nombre := ExtraerNombre(texto)
 	return validarNombre(nombre, j, sl.prevClave, sl.prevCedula, g.Validacion), claveNombre(nombre), nil

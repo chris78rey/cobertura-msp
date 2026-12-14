@@ -3,6 +3,7 @@ package msp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -402,6 +403,15 @@ func textoPDF(pdf []byte) (string, error) {
 		return "", fmt.Errorf("pdftotext: %w (%s)", err, strings.TrimSpace(errb.String()))
 	}
 	return out.String(), nil
+}
+
+// ErrServicioNoDisponible: el certificado trae «Servicio no disponible» en alguna institución.
+var ErrServicioNoDisponible = errors.New("el portal respondió «Servicio no disponible» en alguna institución; no se guardó el PDF")
+
+// servicioNoDisponible dice si el texto del certificado (salida de pdftotext) trae la frase
+// «Servicio no disponible», sin importar mayúsculas ni cómo vengan partidos los espacios.
+func servicioNoDisponible(texto string) bool {
+	return strings.Contains(strings.Join(strings.Fields(strings.ToLower(texto)), " "), "servicio no disponible")
 }
 
 // Estados de la validación del nombre de un PDF aceptado.
