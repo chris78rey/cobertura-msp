@@ -113,6 +113,9 @@ type Job struct {
 	// ForzarNombre: aceptar el PDF aunque la validación del nombre lo rechace (queda
 	// registrado como FORZADO). Solo para casos revisados a mano.
 	ForzarNombre bool
+	// SinNombre (pestaña «Por lista»): el nombre no bloquea el PDF, solo genera un aviso. A
+	// cambio se exige que la cédula y la fecha impresas sean las consultadas.
+	SinNombre bool
 }
 
 type Result struct {
@@ -307,7 +310,16 @@ func (g *Generator) validarPDF(pdf []byte, j Job, sl *slot) (veredicto, string, 
 		return veredicto{}, "", ErrServicioNoDisponible
 	}
 	nombre := ExtraerNombre(texto)
-	return validarNombre(nombre, j, sl.prevClave, sl.prevCedula, g.Validacion), claveNombre(nombre), nil
+	v := validarNombre(nombre, j, sl.prevClave, sl.prevCedula, g.Validacion)
+	if j.SinNombre {
+		if err := comprobarCedulaFecha(texto, j); err != nil {
+			return veredicto{}, "", err
+		}
+		if v.Motivo != "" {
+			v.Estado, v.Motivo = ValNombreDistinto, ""
+		}
+	}
+	return v, claveNombre(nombre), nil
 }
 
 // writeFileAtomic escribe a un temporal y lo renombra: el nombre final nunca queda con un

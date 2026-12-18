@@ -106,6 +106,7 @@ button{padding:12px 24px;border-radius:8px;border:none;font-size:1em;font-weight
   <div class="tabs">
     <div class="tab active" onclick="switchTab('periodo')">📅 Por período</div>
     <div class="tab" onclick="switchTab('rango')">🔢 Por rango</div>
+    <div class="tab" onclick="switchTab('lista')">📋 Por lista</div>
   </div>
 
   <div id="tab-periodo" class="tab-content active">
@@ -144,6 +145,17 @@ button{padding:12px 24px;border-radius:8px;border:none;font-size:1em;font-weight
     </div>
   </div>
 
+  <div id="tab-lista" class="tab-content">
+    <div class="card">
+      <h2>📋 Descargar por lista</h2>
+      <label for="lista">N° de planilla (uno por línea, o separados por espacios o comas)</label>
+      <textarea id="lista" rows="8" placeholder="Un número por línea" style="width:100%;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:.95em;font-family:inherit;resize:vertical"></textarea>
+      <p style="color:#94a3b8;font-size:.8em;margin:8px 0 12px">Usa las cédulas registradas en cada planilla. No exige que el nombre coincida; sí que la cédula y la fecha del PDF sean las consultadas.</p>
+      <button class="btn-success" id="btn-lista" onclick="descargarLista()">📥 Descargar</button>
+      <p id="lista-aviso" style="color:#facc15;font-size:.85em;margin-top:10px;white-space:pre-line"></p>
+    </div>
+  </div>
+
   <div id="results-card" class="card hidden">
     <h2>📊 Resultados <span id="results-count"></span></h2>
     <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap">
@@ -164,6 +176,7 @@ button{padding:12px 24px;border-radius:8px;border:none;font-size:1em;font-weight
     <div class="progress-bar"><div class="progress-fill" id="progress" style="width:0%"></div></div>
     <p id="progress-text" style="margin-top:8px;color:#94a3b8;font-size:.85em"></p>
     <div id="download-all" class="hidden" style="margin-top:12px"></div>
+    <p id="detalle-lista" style="margin-top:12px;color:#facc15;font-size:.85em;white-space:pre-line"></p>
   </div>
 
   </div><!-- /main-app -->
@@ -225,7 +238,7 @@ function withToken(url) { return sessionToken ? url + (url.includes('?')?'&':'?'
 function switchTab(tab) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-  document.querySelector('.tab:nth-child(' + (tab==='periodo'?1:2) + ')').classList.add('active');
+  document.querySelector('.tab:nth-child(' + ({periodo:1,rango:2,lista:3})[tab] + ')').classList.add('active');
   document.getElementById('tab-' + tab).classList.add('active');
   if (tab === 'periodo' && !periodosLoaded) loadPeriodos();
 }
@@ -281,7 +294,7 @@ async function loadPlanillas() {
   try {
     const resp = await fetch(url);
     if (!resp.ok) { toast('Error al consultar', false); return; }
-    coberturas = await resp.json();
+    coberturas = await resp.json(); modoLista = false;
     renderResults();
     document.getElementById('results-card').classList.remove('hidden');
     if (coberturas.length===0) toast('No se encontraron planillas', false);
@@ -298,11 +311,54 @@ async function doQuery() {
     if (!resp.ok) { toast('Error al consultar: '+await resp.text(), false); return; }
     const data = await resp.json();
     if (!Array.isArray(data)) { toast('Respuesta inválida del servidor', false); return; }
-    coberturas = data; renderResults();
+    coberturas = data; modoLista = false; renderResults();
     document.getElementById('results-card').classList.remove('hidden');
     if (coberturas.length===0) toast('No se encontraron coberturas', false);
     else toast(coberturas.length+' coberturas encontradas', true);
   } catch(e) { toast('Error de conexión', false); }
+}
+
+// ========== LISTA ==========
+let modoLista = false; // los resultados en pantalla vienen de «Por lista»: no se exige el nombre
+async function descargarLista() {
+  const aviso = document.getElementById('lista-aviso'), btn = document.getElementById('btn-lista');
+  const partes = document.getElementById('lista').value.split(/[\s,;]+/).filter(x => x);
+  const malos = partes.filter(x => !/^\d{1,15}$/.test(x));
+  const nums = [...new Set(partes.filter(x => /^\d{1,15}$/.test(x)).map(Number))];
+  aviso.textContent = '';
+  if (malos.length) { aviso.textContent = 'No son números de planilla: '+malos.join(', '); return; }
+  if (!nums.length) { toast('Ingresá al menos una planilla', false); return; }
+  if (nums.length>2000) { toast('Máximo 2000 planillas. Ingresaste '+nums.length, false); return; }
+  if (document.getElementById('btn-generate').disabled) { toast('Ya hay una descarga en curso', false); return; }
+  btn.disabled = true;
+  try {
+    const resp = await fetch(withToken('/api/query-lista'), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tramites:nums})});
+    if (!resp.ok) { toast('Error al consultar: '+await resp.text(), false); return; }
+    const data = await resp.json(), lineas = [];
+    const sinDocs = data.encontradas.filter(t => t.total_pdfs===0).map(t => t.tramite);
+    if (data.no_encontradas.length) lineas.push('No existen: '+data.no_encontradas.join(', '));
+    if (data.con_error.length) lineas.push('No se pudieron leer de Oracle: '+data.con_error.join(', '));
+    if (sinDocs.length) lineas.push('Sin cédula o sin fecha hasta, no hay qué consultar: '+sinDocs.join(', '));
+    aviso.textContent = lineas.join('\n');
+    coberturas = data.encontradas.filter(t => t.total_pdfs>0);
+    if (!coberturas.length) { toast('No hay planillas para descargar', false); return; }
+    modoLista = true; renderResults(); selectAll();
+    document.getElementById('results-card').classList.remove('hidden');
+    await doGenerate();
+  } catch(e) { toast('Error de conexión', false); }
+  finally { btn.disabled = false; }
+}
+
+function mostrarDetalleLista(jobs) {
+  const textos = {NOMBRE_NO_COINCIDE:'descargado, pero el nombre no coincide con Oracle', REVISAR:'descargado, nombre parecido pero no igual', SIN_REFERENCIA:'descargado, no hay nombre en Oracle para comparar', SIN_NOMBRE_PDF:'descargado, el PDF no trae nombre'};
+  const lineas = [];
+  jobs.filter(j => j.sin_nombre).forEach(j => {
+    (j.avisos||[]).forEach(a => { const [cc, est] = a.split(': '); lineas.push('⚠️ '+j.tramite+' '+cc+': '+(textos[est]||est)); });
+    const errs = j.errores||[];
+    errs.forEach(e => lineas.push('❌ '+j.tramite+' '+e));
+    if (j.status==='error' && !errs.length) lineas.push('❌ '+j.tramite+': '+j.error);
+  });
+  document.getElementById('detalle-lista').textContent = lineas.join('\n');
 }
 
 // ========== RESULTADOS ==========
@@ -355,10 +411,11 @@ async function doGenerate() {
   document.getElementById('progress').style.width = '0%';
   document.getElementById('progress-text').textContent = 'Consultando el MSP...';
   document.getElementById('elapsed').textContent = '00:00';
+  document.getElementById('detalle-lista').textContent = '';
   completadas.clear();
 
   try {
-    const resp = await fetch('/api/generate', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tramites:selected,workers:1,client_id:clientId,token:sessionToken})});
+    const resp = await fetch('/api/generate', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tramites:selected,workers:1,client_id:clientId,token:sessionToken,sin_nombre:modoLista})});
     if (!resp.ok) { const errText = await resp.text(); toast(errText.includes('espacio')?'Espacio insuficiente':'Error', false); document.getElementById('btn-generate').disabled=false; return; }
     const data = await resp.json();
     let msg = 'Descargando '+data.job_ids.length+' coberturas...';
@@ -383,6 +440,7 @@ async function pollStatus() {
     let totalAll=0, doneAll=0, failedAll=0, allDone=true;
     let totalCob=jobs.length, doneCob=0;
     jobs.forEach(j => { totalAll+=j.total; doneAll+=j.completed; failedAll+=j.failed; if(j.status==='running'||j.status==='pending')allDone=false; if(j.status==='done')doneCob++; if(j.status==='done'&&j.completed>0)completadas.add(j.tramite); });
+    mostrarDetalleLista(jobs);
     const pct = totalAll>0?Math.round((doneAll/totalAll)*100):0;
     document.getElementById('progress').style.width = pct+'%';
     if(genStartTime) document.getElementById('elapsed').textContent = '⏱ '+fmtElapsed(Date.now()-genStartTime);
@@ -395,7 +453,7 @@ async function pollStatus() {
       document.getElementById('elapsed').textContent='✅ Completado';
       document.getElementById('btn-generate').disabled=false;
       playDone(); toast('¡Listo! '+doneAll+' documentos en '+totalCob+' coberturas descargados', true);
-      if(completadas.size>0) { const dlAll=document.getElementById('download-all'); dlAll.classList.remove('hidden'); dlAll.innerHTML='<div style="display:flex;gap:8px"><a href="/api/download-zip" class="folder-link" style="background:#16a34a;color:#fff;border-color:#16a34a;font-size:.95em;padding:10px 20px">📦 Descargar ZIP ('+totalCob+' coberturas / '+doneAll+' documentos)</a></div>'; }
+      if(completadas.size>0) { const dlAll=document.getElementById('download-all'); dlAll.classList.remove('hidden'); dlAll.innerHTML='<div style="display:flex;gap:8px"><a href="/api/download-zip?client='+encodeURIComponent(clientId)+'" class="folder-link" style="background:#16a34a;color:#fff;border-color:#16a34a;font-size:.95em;padding:10px 20px">📦 Descargar ZIP ('+totalCob+' coberturas / '+doneAll+' documentos)</a></div>'; }
     }
   } catch(e) {}
 }

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,7 @@ type Server struct {
 	mu            sync.Mutex
 	jobs          map[string]*JobStatus
 	lastTramites  []int64
+	lastPorClient map[string][]int64 // última generación de cada cliente (para su ZIP)
 	logBuf        *logBuffer
 	listener      net.Listener
 	downloadCount map[string]int
@@ -82,16 +84,19 @@ type JobStatus struct {
 	// Avisos: PDFs aceptados que conviene revisar (nombre dudoso, sin referencia, forzado...).
 	Avisos       []string `json:"avisos,omitempty"`
 	ForzarNombre bool     `json:"forzar_nombre,omitempty"`
+	SinNombre    bool     `json:"sin_nombre,omitempty"`
+	Errores      []string `json:"errores,omitempty"` // un mensaje por cada PDF que no se pudo obtener
 }
 
 func New(db *sql.DB, schema, outDir string) *Server {
-	return &Server{db: db, schema: schema, outDir: outDir, jobs: make(map[string]*JobStatus), logBuf: newLogBuffer(), downloadCount: make(map[string]int), sessions: oracle.NewSessionManager(), Validacion: msp.DefaultValidacion()}
+	return &Server{db: db, schema: schema, outDir: outDir, jobs: make(map[string]*JobStatus), lastPorClient: make(map[string][]int64), logBuf: newLogBuffer(), downloadCount: make(map[string]int), sessions: oracle.NewSessionManager(), Validacion: msp.DefaultValidacion()}
 }
 
 func (s *Server) Start(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/query", s.handleQuery)
+	mux.HandleFunc("/api/query-lista", s.handleQueryLista)
 	mux.HandleFunc("/api/generate", s.handleGenerate)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/download/", s.handleDownload)
@@ -196,6 +201,66 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(results)
 }
 
+// handleQueryLista busca las planillas de una lista (pestaña «Por lista»). Informa aparte las
+// que no existen y las que no se pudieron leer, para que ninguna desaparezca en silencio.
+func (s *Server) handleQueryLista(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tramites []int64 `json:"tramites"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	lista := sinRepetidos(req.Tramites)
+	if len(lista) == 0 || len(lista) > 2000 {
+		http.Error(w, "la lista debe tener entre 1 y 2000 planillas", 400)
+		return
+	}
+	resp := struct {
+		Encontradas   []TramiteInfo `json:"encontradas"`
+		NoEncontradas []int64       `json:"no_encontradas"`
+		ConError      []int64       `json:"con_error"`
+	}{[]TramiteInfo{}, []int64{}, []int64{}}
+	db := s.getDB(r)
+	for _, t := range lista {
+		tr, err := oracle.GetTramite(db, s.schema, t)
+		switch {
+		case err == nil:
+			resp.Encontradas = append(resp.Encontradas, s.tramiteInfo(tr))
+		case errors.Is(err, sql.ErrNoRows):
+			resp.NoEncontradas = append(resp.NoEncontradas, t)
+		default:
+			fmt.Fprintf(os.Stderr, "[LISTA] no se pudo leer el trámite %d: %v\n", t, err)
+			resp.ConError = append(resp.ConError, t)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) tramiteInfo(tr *oracle.Tramite) TramiteInfo {
+	n := countPDFs(filepath.Join(s.outDir, fmt.Sprintf("%d", tr.DIG_TRAMITE)))
+	return TramiteInfo{
+		Tramite: tr.DIG_TRAMITE, Cedula: tr.DIG_CEDULA, Menor: tr.DIG_MENOR_EDAD,
+		Tandas: tr.Tandas, TotalPDFs: len(tr.BuildJobs()),
+		Planilla: tr.DIG_FECHA_PLANILLA, Hasta: tr.DIG_FECHA_HASTA, Alta: tr.DIG_FECHA_ALTA,
+		Dep01: tr.DIG_DEPENDIENTE_01, Dep02: tr.DIG_DEPENDIENTE_02,
+		HasPDFs: n > 0, PDFCount: n,
+	}
+}
+
+func sinRepetidos(v []int64) []int64 {
+	visto := make(map[int64]bool, len(v))
+	var out []int64
+	for _, x := range v {
+		if !visto[x] {
+			visto[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 type GenRequest struct {
 	Tramites []int64 `json:"tramites"`
 	Workers  int     `json:"workers"`
@@ -204,6 +269,8 @@ type GenRequest struct {
 	// ForzarNombre: aceptar los PDF aunque su nombre no coincida con Oracle. Solo para
 	// trámites ya revisados a mano; no lo envía la página web.
 	ForzarNombre bool `json:"forzar_nombre"`
+	// SinNombre: pestaña «Por lista» (ver msp.Job.SinNombre).
+	SinNombre bool `json:"sin_nombre"`
 }
 
 func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
@@ -239,13 +306,14 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.lastTramites = req.Tramites
+	s.lastPorClient[req.ClientID] = req.Tramites
 	s.mu.Unlock()
 
 	var jobIDs []string
 	for _, t := range req.Tramites {
 		id := fmt.Sprintf("%s_%d_%d", req.ClientID, t, time.Now().UnixNano())
 		s.mu.Lock()
-		s.jobs[id] = &JobStatus{ID: id, Tramite: t, Status: "pending", StartedAt: time.Now().Format(time.RFC3339), ClientID: req.ClientID, Token: req.Token, ForzarNombre: req.ForzarNombre}
+		s.jobs[id] = &JobStatus{ID: id, Tramite: t, Status: "pending", StartedAt: time.Now().Format(time.RFC3339), ClientID: req.ClientID, Token: req.Token, ForzarNombre: req.ForzarNombre, SinNombre: req.SinNombre}
 		s.mu.Unlock()
 		jobIDs = append(jobIDs, id)
 	}
@@ -322,10 +390,10 @@ func (s *Server) runGeneration(tramites []int64, workers int) {
 func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generator) {
 	// Usar la conexión Oracle del usuario si hay sesión
 	db := s.db
-	forzar := false
+	forzar, sinNombre := false, false
 	s.mu.Lock()
 	if js, ok := s.jobs[jobID]; ok {
-		forzar = js.ForzarNombre
+		forzar, sinNombre = js.ForzarNombre, js.SinNombre
 		if js.Token != "" {
 			if session := s.sessions.GetSession(js.Token); session != nil {
 				db = session.DB
@@ -369,7 +437,7 @@ func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generato
 	gen.SetOutputDir(tramDir)
 	specs := make([]msp.Job, len(jobs))
 	for i, j := range jobs {
-		spec := msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum, Tramite: tramiteID, ForzarNombre: forzar}
+		spec := msp.Job{Cedula: j.Cedula, Fecha: j.Fecha, PDFNum: j.PDFNum, Tramite: tramiteID, ForzarNombre: forzar, SinNombre: sinNombre}
 		for ced := range refs {
 			r := refs[ced]
 			if ced == j.Cedula {
@@ -390,6 +458,7 @@ func (s *Server) processTramite(tramiteID int64, jobID string, gen *msp.Generato
 			s.updateJob(jobID, func(js *JobStatus) {
 				js.Failed++
 				js.Error = fmt.Sprintf("CC_%02d: %v", res.PDFNum, res.Error)
+				js.Errores = append(js.Errores, js.Error)
 			})
 			return
 		}
@@ -521,8 +590,11 @@ func (s *Server) handleListPDFs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownloadZip(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	lastTramites := make([]int64, len(s.lastTramites))
-	copy(lastTramites, s.lastTramites)
+	ultimos := s.lastTramites
+	if c := r.URL.Query().Get("client"); c != "" {
+		ultimos = s.lastPorClient[c] // solo lo de este cliente, no lo último de cualquiera
+	}
+	lastTramites := append([]int64(nil), ultimos...)
 	s.mu.Unlock()
 
 	if len(lastTramites) == 0 {

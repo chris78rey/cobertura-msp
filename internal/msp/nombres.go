@@ -416,11 +416,12 @@ func servicioNoDisponible(texto string) bool {
 
 // Estados de la validación del nombre de un PDF aceptado.
 const (
-	ValCoincide      = "COINCIDE"
-	ValRevisar       = "REVISAR"        // aceptado, pero el parecido es dudoso: revisar a mano
-	ValSinReferencia = "SIN_REFERENCIA" // no hay nombre en Oracle con qué comparar
-	ValSinNombrePDF  = "SIN_NOMBRE_PDF" // el certificado no trae nombre
-	ValForzado       = "FORZADO"        // habría sido rechazado; se aceptó por orden expresa
+	ValCoincide       = "COINCIDE"
+	ValRevisar        = "REVISAR"            // aceptado, pero el parecido es dudoso: revisar a mano
+	ValSinReferencia  = "SIN_REFERENCIA"     // no hay nombre en Oracle con qué comparar
+	ValSinNombrePDF   = "SIN_NOMBRE_PDF"     // el certificado no trae nombre
+	ValNombreDistinto = "NOMBRE_NO_COINCIDE" // aceptado sin exigir el nombre (Job.SinNombre)
+	ValForzado        = "FORZADO"            // habría sido rechazado; se aceptó por orden expresa
 )
 
 // Motivos de rechazo.
